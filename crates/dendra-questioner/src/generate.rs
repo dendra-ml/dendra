@@ -51,6 +51,7 @@ pub fn start(state: Rc<State>, g: Generation) -> flume::Receiver<Out> {
 }
 
 async fn run(state: &State, g: Generation, tx: &flume::Sender<Out>) -> Result<(), String> {
+    let started = std::time::Instant::now();
     let request = GenerateRequest {
         prompt: g.prompt.clone(),
         sampling: Some(g.sampling),
@@ -97,6 +98,13 @@ async fn run(state: &State, g: Generation, tx: &flume::Sender<Out>) -> Result<()
             Some(generate_event::Event::Done(d)) => {
                 held.push_str(&detok.finish(&state.text));
                 let usage = Usage { prompt: d.prompt_tokens, completion: d.completion_tokens, cached: d.cached_tokens };
+                eprintln!(
+                    "dendra-questioner: done: {} prompt tokens ({} cached), {} generated, {:.1?}",
+                    usage.prompt,
+                    usage.cached,
+                    usage.completion,
+                    started.elapsed()
+                );
                 let finish = match find_stop(&mut held, &g.stop) {
                     Some(stop) => Finish::StopString(stop),
                     None if d.reason == done::Reason::Length as i32 => Finish::Length,

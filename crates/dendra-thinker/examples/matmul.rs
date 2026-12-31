@@ -1,17 +1,19 @@
-//! Times one matmul on Burn's CPU backend.
+//! Times one matmul on Burn's CPU backend in f32, f16 and bf16.
 use std::time::Instant;
 
-use burn::tensor::{Device, Distribution, Tensor};
+use burn::tensor::{DType, Device, Distribution, Tensor};
 
 fn main() {
     let d = Device::flex();
-    let a = Tensor::<2>::random([512, 1024], Distribution::Default, &d);
-    let b = Tensor::<2>::random([1024, 3072], Distribution::Default, &d);
-    for _ in 0..3 {
-        let t = Instant::now();
-        let c = a.clone().matmul(b.clone());
-        let _ = c.into_data();
-        let s = t.elapsed().as_secs_f64();
-        println!("matmul 512x1024x3072: {:.1} ms, {:.0} GFLOPS", s * 1e3, 2.0 * 512.0 * 1024.0 * 3072.0 / s / 1e9);
+    for dtype in [DType::F32, DType::F16, DType::BF16] {
+        let a = Tensor::<2>::random([512, 2048], Distribution::Default, &d).cast(dtype);
+        let b = Tensor::<2>::random([2048, 6144], Distribution::Default, &d).cast(dtype);
+        let mut best = f64::MAX;
+        for _ in 0..4 {
+            let t = Instant::now();
+            let _ = a.clone().matmul(b.clone()).into_data();
+            best = best.min(t.elapsed().as_secs_f64());
+        }
+        println!("{dtype:?} 512x2048x6144: {:.1} ms, {:.0} GFLOPS", best * 1e3, 2.0 * 512.0 * 2048.0 * 6144.0 / best / 1e9);
     }
 }

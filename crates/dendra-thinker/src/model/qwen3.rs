@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use burn::tensor::{
-    Device, Int, Tensor, TensorData,
+    DType, Device, Int, Tensor, TensorData,
     activation::silu,
     module::attention,
     ops::{AttentionModuleOptions, CausalAlignment},
@@ -37,6 +37,11 @@ impl Config {
     }
 }
 
+/// Linear layers keep their weights and multiply in this type. f16 is about 4x faster on Arm
+/// CPUs, but Burn's CPU kernels lose enough precision that greedy output drifts from
+/// transformers after a few tokens, so this stays f32 for now.
+const MATMUL_DTYPE: DType = DType::F32;
+
 /// A linear layer stored as `[d_in, d_out]`, so `forward` is one matmul.
 struct Linear {
     weight: Tensor<2>,
@@ -45,7 +50,7 @@ struct Linear {
 impl Linear {
     fn load(w: &Weights, name: &str, device: &Device) -> Result<Self, Error> {
         // Safetensors stores PyTorch's `[d_out, d_in]`.
-        let weight = w.get_transposed(&format!("{name}.weight"), device)?;
+        let weight = w.get_transposed(&format!("{name}.weight"), device)?.cast(MATMUL_DTYPE);
         Ok(Self { weight })
     }
 
@@ -53,7 +58,8 @@ impl Linear {
         // A plain 2D matmul: `[batch * seq, d_in] x [d_in, d_out]`.
         let [b, s, d] = x.dims();
         let [_, d_out] = self.weight.dims();
-        x.reshape([b * s, d]).matmul(self.weight.clone()).reshape([b, s, d_out])
+        let x = x.reshape([b * s, d]).cast(MATMUL_DTYPE);
+        x.matmul(self.weight.clone()).cast(DType::F32).reshape([b, s, d_out])
     }
 }
 
@@ -198,29 +204,41 @@ impl Qwen3 {
             ..Default::default()
         };
 
+        let profile = std::env::var_os("DENDRA_PROFILE").is_some();
+        let mut prof = Profile::new(profile);
         for (layer, slot) in self.layers.iter().zip(cache.layers.iter_mut()) {
             let h = layer.input_norm.forward(x.clone());
+            prof.mark("norm", &h);
             let q = layer.q_proj.forward(h.clone()).reshape([1, seq, c.num_attention_heads, c.head_dim]);
             let k = layer.k_proj.forward(h.clone()).reshape([1, seq, c.num_key_value_heads, c.head_dim]);
             let v = layer.v_proj.forward(h).reshape([1, seq, c.num_key_value_heads, c.head_dim]);
+            prof.mark("qkv matmul", &v);
             let q = rope(layer.q_norm.forward(q).swap_dims(1, 2), &cos, &sin);
             let k = rope(layer.k_norm.forward(k).swap_dims(1, 2), &cos, &sin);
             let v = v.swap_dims(1, 2);
+            prof.mark("qk norm + rope", &k);
             let (k, v) = match slot.take() {
                 Some((pk, pv)) => (Tensor::cat(vec![pk, k], 2), Tensor::cat(vec![pv, v], 2)),
                 None => (k, v),
             };
             *slot = Some((k.clone(), v.clone()));
+            prof.mark("kv cat", &v);
             let k = repeat_kv(k, groups);
             let v = repeat_kv(v, groups);
+            prof.mark("repeat kv", &v);
             let a = attention(q, k, v, None, None, None, options);
+            prof.mark("attention", &a);
             let a = a.swap_dims(1, 2).reshape([1, seq, c.num_attention_heads * c.head_dim]);
             x = x + layer.o_proj.forward(a);
+            prof.mark("o matmul", &x);
 
             let h = layer.post_norm.forward(x.clone());
+            prof.mark("norm", &h);
             let mlp = silu(layer.gate_proj.forward(h.clone())) * layer.up_proj.forward(h);
             x = x + layer.down_proj.forward(mlp);
+            prof.mark("mlp matmul", &x);
         }
+        prof.print();
         cache.len += seq;
 
         let last = self.norm.forward(x.narrow(1, seq - 1, 1)).reshape([1, c.hidden_size]);
@@ -274,4 +292,38 @@ pub fn argmax(logits: &[f32]) -> u32 {
         }
     }
     best as u32
+}
+
+/// Optional timing of a forward pass's parts (`DENDRA_PROFILE=1`). Each mark waits for the
+/// tensor, so it slows the pass a little.
+struct Profile {
+    on: bool,
+    last: std::time::Instant,
+    parts: Vec<(&'static str, f64)>,
+}
+
+impl Profile {
+    fn new(on: bool) -> Self {
+        Self { on, last: std::time::Instant::now(), parts: vec![] }
+    }
+
+    fn mark<const D: usize>(&mut self, name: &'static str, t: &Tensor<D>) {
+        if !self.on {
+            return;
+        }
+        let _ = t.clone().into_data();
+        let s = self.last.elapsed().as_secs_f64();
+        match self.parts.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, total)) => *total += s,
+            None => self.parts.push((name, s)),
+        }
+        self.last = std::time::Instant::now();
+    }
+
+    fn print(&self) {
+        if self.on {
+            let parts: Vec<String> = self.parts.iter().map(|(n, s)| format!("{n} {s:.2}s")).collect();
+            eprintln!("profile: {}", parts.join(", "));
+        }
+    }
 }

@@ -238,7 +238,7 @@ fn openai_usage(u: Usage) -> Value {
 /// tool uses become `tool_calls`, and tools take OpenAI's shape, which Qwen's template reads.
 fn anthropic_prompt(state: &State, body: &Value) -> Result<(String, bool), (StatusCode, String)> {
     let mut messages = vec![];
-    let system = content_text(&body["system"])?;
+    let system = without_billing_header(&content_text(&body["system"])?);
     if !system.is_empty() {
         messages.push(json!({ "role": "system", "content": system }));
     }
@@ -287,6 +287,10 @@ fn anthropic_prompt(state: &State, body: &Value) -> Result<(String, bool), (Stat
         .unwrap_or_default();
     let thinking = body["thinking"]["type"].as_str() == Some("enabled");
     let prompt = state.text.render(&messages, &tools, thinking).map_err(bad)?;
+    if let Some(dir) = std::env::var_os("DENDRA_DUMP_DIR") {
+        // For debugging: the exact prompt the model sees.
+        let _ = std::fs::write(std::path::Path::new(&dir).join(format!("prompt-{}.txt", unique())), &prompt);
+    }
     Ok((prompt, !tools.is_empty()))
 }
 
@@ -564,4 +568,43 @@ fn split_all(text: &str) -> (String, Vec<ToolCall>) {
     let (rest, calls) = split.finish();
     out.push_str(&rest);
     (out.trim().to_string(), calls)
+}
+
+/// Claude Code starts its system prompt with `x-anthropic-billing-header: cc_version=...;
+/// cc_entrypoint=...;`, where the version carries a fingerprint of the conversation. It means
+/// nothing to the model, and leaving it in would give every conversation a different first
+/// line, so no two could share the prefix cache.
+fn without_billing_header(system: &str) -> String {
+    const HEADER: &str = "x-anthropic-billing-header:";
+    let Some(rest) = system.strip_prefix(HEADER) else {
+        return system.to_string();
+    };
+    // The header is `key=value;` pairs; the prompt starts after the last of them.
+    let mut end = 0;
+    for (i, part) in rest.split_inclusive(';').scan(0, |at, p| {
+        let start = *at;
+        *at += p.len();
+        Some((start, p))
+    }) {
+        if part.trim_start().split_once('=').is_some_and(|(k, _)| !k.trim().contains(char::is_whitespace)) && part.ends_with(';') {
+            end = i + part.len();
+        } else {
+            break;
+        }
+    }
+    rest[end..].trim_start().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without_billing_header;
+
+    #[test]
+    fn drops_claude_codes_billing_header() {
+        let a = without_billing_header("x-anthropic-billing-header: cc_version=2.1.329.0a8; cc_entrypoint=t3-code;You are a Claude agent.");
+        let b = without_billing_header("x-anthropic-billing-header: cc_version=2.1.329.387; cc_entrypoint=cli;\nYou are a Claude agent.");
+        assert_eq!(a, "You are a Claude agent.");
+        assert_eq!(a, b);
+        assert_eq!(without_billing_header("You are helpful."), "You are helpful.");
+    }
 }
