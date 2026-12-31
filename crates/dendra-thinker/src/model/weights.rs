@@ -8,17 +8,32 @@ use safetensors::{Dtype, SafeTensors};
 
 use crate::Error;
 
-/// A memory-mapped safetensors file.
+/// Memory-mapped safetensors files: one `model.safetensors`, or the shards listed in
+/// `model.safetensors.index.json`.
 pub struct Weights {
-    mmap: Mmap,
+    files: Vec<Mmap>,
 }
 
 impl Weights {
-    pub fn open(path: &Path) -> Result<Self, Error> {
-        let file = File::open(path).map_err(|e| Error::Io(path.display().to_string(), e))?;
-        // SAFETY: the file is opened read-only and is not modified while mapped.
-        let mmap = unsafe { Mmap::map(&file) }.map_err(|e| Error::Io(path.display().to_string(), e))?;
-        Ok(Self { mmap })
+    /// Opens the weights in a model directory.
+    pub fn open_dir(dir: &Path) -> Result<Self, Error> {
+        let single = dir.join("model.safetensors");
+        if single.exists() {
+            return Ok(Self { files: vec![map(&single)?] });
+        }
+        let index = dir.join("model.safetensors.index.json");
+        let text = std::fs::read_to_string(&index).map_err(|e| Error::Io(index.display().to_string(), e))?;
+        let index: serde_json::Value = serde_json::from_str(&text).map_err(|e| Error::Weights(e.to_string()))?;
+        let mut names: Vec<&str> = index["weight_map"]
+            .as_object()
+            .ok_or_else(|| Error::Weights("the index has no weight_map".into()))?
+            .values()
+            .filter_map(|v| v.as_str())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        let files = names.iter().map(|n| map(&dir.join(n))).collect::<Result<_, _>>()?;
+        Ok(Self { files })
     }
 
     /// Reads one tensor as `f32`, checking its rank.
@@ -42,8 +57,12 @@ impl Weights {
     }
 
     fn read(&self, name: &str, rank: usize) -> Result<(Vec<f32>, Vec<usize>), Error> {
-        let st = SafeTensors::deserialize(&self.mmap).map_err(|e| Error::Weights(e.to_string()))?;
-        let view = st.tensor(name).map_err(|_| Error::MissingTensor(name.to_string()))?;
+        let view = self
+            .files
+            .iter()
+            .filter_map(|m| SafeTensors::deserialize(m).ok())
+            .find_map(|st| st.tensor(name).ok())
+            .ok_or_else(|| Error::MissingTensor(name.to_string()))?;
         let shape = view.shape().to_vec();
         if shape.len() != rank {
             return Err(Error::Weights(format!("{name}: expected rank {rank}, got {shape:?}")));
@@ -68,8 +87,15 @@ impl Weights {
     }
 
     pub fn contains(&self, name: &str) -> bool {
-        SafeTensors::deserialize(&self.mmap)
-            .map(|st| st.tensor(name).is_ok())
-            .unwrap_or(false)
+        self.files
+            .iter()
+            .filter_map(|m| SafeTensors::deserialize(m).ok())
+            .any(|st| st.tensor(name).is_ok())
     }
+}
+
+fn map(path: &Path) -> Result<Mmap, Error> {
+    let file = File::open(path).map_err(|e| Error::Io(path.display().to_string(), e))?;
+    // SAFETY: the file is opened read-only and is not modified while mapped.
+    unsafe { Mmap::map(&file) }.map_err(|e| Error::Io(path.display().to_string(), e))
 }

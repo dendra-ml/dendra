@@ -299,9 +299,12 @@ async fn messages(state: Rc<State>, body: Value) -> Answer {
     let g = generation(&state, &body, &prompt, stops)?;
     let tool_names: Vec<&str> = body["tools"].as_array().map(|t| t.iter().filter_map(|t| t["name"].as_str()).collect()).unwrap_or_default();
     eprintln!(
-        "dendra-questioner: messages: {} prompt tokens, {} messages, {} tools {:?}, system {} chars",
+        "dendra-questioner: messages: {} prompt tokens, {} messages, temperature {} top_p {} top_k {}, {} tools {:?}, system {} chars",
         g.prompt.len(),
         body["messages"].as_array().map_or(0, Vec::len),
+        body["temperature"],
+        body["top_p"],
+        body["top_k"],
         tool_names.len(),
         tool_names,
         content_text(&body["system"]).map(|s| s.len()).unwrap_or(0),

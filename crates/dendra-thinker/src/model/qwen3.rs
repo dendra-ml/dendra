@@ -132,7 +132,7 @@ impl Qwen3 {
     /// Loads `config.json` and `model.safetensors` from a model directory.
     pub fn load(dir: &Path, device: &Device) -> Result<Self, Error> {
         let config = Config::load(dir)?;
-        let w = Weights::open(&dir.join("model.safetensors"))?;
+        let w = Weights::open_dir(dir)?;
         let eps = config.rms_norm_eps;
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for i in 0..config.num_hidden_layers {

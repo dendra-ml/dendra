@@ -34,7 +34,7 @@ fn engine_matches_transformers_and_reuses_the_prefix() {
         eprintln!("skipped: DENDRA_QWEN3_DIR is not set");
         return;
     };
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/qwen3-0.6b.json");
+    let path = &std::env::var("DENDRA_QWEN3_FIXTURE").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/qwen3-0.6b.json").into());
     let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let case = &fixture["cases"][0];
     let prompt = ids(&case["input_ids"]);

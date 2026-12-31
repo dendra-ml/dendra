@@ -11,7 +11,7 @@ fn model_dir() -> Option<PathBuf> {
 }
 
 fn fixture() -> Value {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/qwen3-0.6b.json");
+    let path = &std::env::var("DENDRA_QWEN3_FIXTURE").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/qwen3-0.6b.json").into());
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
