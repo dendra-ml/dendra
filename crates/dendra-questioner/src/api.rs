@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use crate::{
     State,
     generate::{self, Finish, Generation, Out, Usage},
+    tools::{Splitter, ToolCall},
 };
 
 pub type Body = UnsyncBoxBody<Bytes, Infallible>;
@@ -84,17 +85,28 @@ async fn chat_completions(state: Rc<State>, body: Value) -> Answer {
     for m in body["messages"].as_array().ok_or_else(|| bad("messages is required"))? {
         let role = m["role"].as_str().unwrap_or("user");
         let role = if role == "developer" { "system" } else { role };
-        messages.push(json!({ "role": role, "content": content_text(&m["content"])? }));
+        let mut out = json!({ "role": role, "content": content_text(&m["content"])? });
+        if let Some(calls) = m["tool_calls"].as_array() {
+            out["tool_calls"] = calls.iter().map(|c| json!({ "function": c["function"] })).collect();
+        }
+        messages.push(out);
     }
+    let tools: Vec<Value> = body["tools"].as_array().cloned().unwrap_or_default();
     let thinking = body["chat_template_kwargs"]["enable_thinking"].as_bool().unwrap_or_else(|| {
         body["reasoning_effort"].as_str().is_some_and(|e| e != "none" && e != "minimal")
     });
-    let prompt = state.text.render(&messages, thinking).map_err(bad)?;
+    let prompt = state.text.render(&messages, &tools, thinking).map_err(bad)?;
     let g = generation(&state, &body, &prompt, openai_stops(&body["stop"]))?;
     let id = format!("chatcmpl-{}", unique());
     let model = state.info.name.clone();
     let usage_in_stream = body["stream_options"]["include_usage"].as_bool().unwrap_or(false);
+    let use_tools = !tools.is_empty();
     let outs = generate::start(state, g);
+    let openai_calls = |calls: &[ToolCall]| -> Vec<Value> {
+        calls.iter().enumerate().map(|(i, c)| json!({
+            "index": i, "id": format!("call_{}_{i}", unique()), "type": "function",
+            "function": { "name": c.name, "arguments": c.arguments.to_string() } })).collect()
+    };
 
     if body["stream"].as_bool().unwrap_or(false) {
         let created = now();
@@ -103,12 +115,28 @@ async fn chat_completions(state: Rc<State>, body: Value) -> Answer {
                     "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }] })
         };
         return Ok(sse(move |tx| async move {
+            let mut split = Splitter::default();
             send_data(&tx, &chunk(json!({ "role": "assistant", "content": "" }), Value::Null));
             while let Ok(out) = outs.recv_async().await {
                 match out {
-                    Out::Text(t) => send_data(&tx, &chunk(json!({ "content": t }), Value::Null)),
+                    Out::Text(t) => {
+                        let t = if use_tools { split.push(&t) } else { t };
+                        if !t.is_empty() {
+                            send_data(&tx, &chunk(json!({ "content": t }), Value::Null));
+                        }
+                    }
                     Out::Finish(f, u) => {
-                        send_data(&tx, &chunk(json!({}), json!(openai_finish(&f))));
+                        let (rest, calls) = split.finish();
+                        if !rest.is_empty() {
+                            send_data(&tx, &chunk(json!({ "content": rest }), Value::Null));
+                        }
+                        let finish = if calls.is_empty() {
+                            openai_finish(&f)
+                        } else {
+                            send_data(&tx, &chunk(json!({ "tool_calls": openai_calls(&calls) }), Value::Null));
+                            "tool_calls"
+                        };
+                        send_data(&tx, &chunk(json!({}), json!(finish)));
                         if usage_in_stream {
                             let mut last = chunk(json!({}), Value::Null);
                             last["choices"] = json!([]);
@@ -127,10 +155,17 @@ async fn chat_completions(state: Rc<State>, body: Value) -> Answer {
         }));
     }
     let (text, finish, usage) = collect(outs).await?;
+    let (text, calls) = if use_tools { split_all(&text) } else { (text, vec![]) };
+    let mut message = json!({ "role": "assistant", "content": if text.is_empty() && !calls.is_empty() { Value::Null } else { json!(text) } });
+    let finish = if calls.is_empty() {
+        openai_finish(&finish)
+    } else {
+        message["tool_calls"] = openai_calls(&calls).into_iter().map(|mut c| { c.as_object_mut().map(|o| o.remove("index")); c }).collect();
+        "tool_calls"
+    };
     Ok(json_response(json!({
         "id": id, "object": "chat.completion", "created": now(), "model": model,
-        "choices": [{ "index": 0, "message": { "role": "assistant", "content": text },
-                      "finish_reason": openai_finish(&finish) }],
+        "choices": [{ "index": 0, "message": message, "finish_reason": finish }],
         "usage": openai_usage(usage),
     })))
 }
@@ -199,7 +234,9 @@ fn openai_usage(u: Usage) -> Value {
 
 // ---- Anthropic ----------------------------------------------------------------------------
 
-fn anthropic_prompt(state: &State, body: &Value) -> Result<String, (StatusCode, String)> {
+/// Anthropic messages in the chat template's terms. Tool results become `tool` messages,
+/// tool uses become `tool_calls`, and tools take OpenAI's shape, which Qwen's template reads.
+fn anthropic_prompt(state: &State, body: &Value) -> Result<(String, bool), (StatusCode, String)> {
     let mut messages = vec![];
     let system = content_text(&body["system"])?;
     if !system.is_empty() {
@@ -207,14 +244,54 @@ fn anthropic_prompt(state: &State, body: &Value) -> Result<String, (StatusCode, 
     }
     for m in body["messages"].as_array().ok_or_else(|| bad("messages is required"))? {
         let role = m["role"].as_str().unwrap_or("user");
-        messages.push(json!({ "role": role, "content": content_text(&m["content"])? }));
+        let blocks = match &m["content"] {
+            Value::Array(blocks) => blocks.clone(),
+            other => vec![json!({ "type": "text", "text": other.as_str().unwrap_or_default() })],
+        };
+        let mut text = String::new();
+        let mut calls = vec![];
+        for b in &blocks {
+            match b["type"].as_str() {
+                Some("text") => text.push_str(b["text"].as_str().unwrap_or_default()),
+                Some("tool_use") => calls.push(json!({ "function": { "name": b["name"], "arguments": b["input"] } })),
+                Some("tool_result") => {
+                    let mut content = content_text(&b["content"])?;
+                    if b["is_error"].as_bool() == Some(true) {
+                        content = format!("Error: {content}");
+                    }
+                    messages.push(json!({ "role": "tool", "content": content }));
+                }
+                Some("image") => return Err(bad("this model doesn't accept images")),
+                _ => {}
+            }
+        }
+        if role == "assistant" {
+            let mut out = json!({ "role": "assistant", "content": text });
+            if !calls.is_empty() {
+                out["tool_calls"] = json!(calls);
+            }
+            messages.push(out);
+        } else if !text.is_empty() {
+            messages.push(json!({ "role": role, "content": text }));
+        }
     }
+    let tools: Vec<Value> = body["tools"]
+        .as_array()
+        .map(|t| {
+            t.iter()
+                .filter(|t| t["name"].is_string())
+                .map(|t| json!({ "type": "function", "function": {
+                    "name": t["name"], "description": t["description"], "parameters": t["input_schema"] } }))
+                .collect()
+        })
+        .unwrap_or_default();
     let thinking = body["thinking"]["type"].as_str() == Some("enabled");
-    state.text.render(&messages, thinking).map_err(bad)
+    let prompt = state.text.render(&messages, &tools, thinking).map_err(bad)?;
+    Ok((prompt, !tools.is_empty()))
 }
 
 async fn messages(state: Rc<State>, body: Value) -> Answer {
-    let prompt = anthropic_prompt(&state, &body)?;
+    let (prompt, use_tools) = anthropic_prompt(&state, &body)?;
     let stops: Vec<String> = body["stop_sequences"]
         .as_array()
         .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
@@ -231,16 +308,44 @@ async fn messages(state: Rc<State>, body: Value) -> Answer {
                 "id": id, "type": "message", "role": "assistant", "model": model, "content": [],
                 "stop_reason": null, "stop_sequence": null,
                 "usage": { "input_tokens": input_tokens, "output_tokens": 0 } } }));
-            send_event(&tx, "content_block_start", &json!({ "type": "content_block_start", "index": 0,
-                "content_block": { "type": "text", "text": "" } }));
+            let mut split = Splitter::default();
+            let mut text_open = false;
+            let text_delta = |tx: &flume::Sender<Bytes>, t: &str, open: &mut bool| {
+                if t.is_empty() {
+                    return;
+                }
+                if !*open {
+                    *open = true;
+                    send_event(tx, "content_block_start", &json!({ "type": "content_block_start", "index": 0,
+                        "content_block": { "type": "text", "text": "" } }));
+                }
+                send_event(tx, "content_block_delta", &json!({ "type": "content_block_delta", "index": 0,
+                    "delta": { "type": "text_delta", "text": t } }));
+            };
             while let Ok(out) = outs.recv_async().await {
                 match out {
-                    Out::Text(t) => send_event(&tx, "content_block_delta", &json!({
-                        "type": "content_block_delta", "index": 0,
-                        "delta": { "type": "text_delta", "text": t } })),
+                    Out::Text(t) => {
+                        let t = if use_tools { split.push(&t) } else { t };
+                        text_delta(&tx, &t, &mut text_open);
+                    }
                     Out::Finish(f, u) => {
-                        let (reason, sequence) = anthropic_finish(&f);
-                        send_event(&tx, "content_block_stop", &json!({ "type": "content_block_stop", "index": 0 }));
+                        let (rest, calls) = std::mem::take(&mut split).finish();
+                        text_delta(&tx, &rest, &mut text_open);
+                        let mut index = 0;
+                        if text_open {
+                            send_event(&tx, "content_block_stop", &json!({ "type": "content_block_stop", "index": 0 }));
+                            index = 1;
+                        }
+                        for (i, c) in calls.iter().enumerate() {
+                            let index = index + i;
+                            send_event(&tx, "content_block_start", &json!({ "type": "content_block_start", "index": index,
+                                "content_block": { "type": "tool_use", "id": format!("toolu_{}_{i}", unique()),
+                                                   "name": c.name, "input": {} } }));
+                            send_event(&tx, "content_block_delta", &json!({ "type": "content_block_delta", "index": index,
+                                "delta": { "type": "input_json_delta", "partial_json": c.arguments.to_string() } }));
+                            send_event(&tx, "content_block_stop", &json!({ "type": "content_block_stop", "index": index }));
+                        }
+                        let (reason, sequence) = if calls.is_empty() { anthropic_finish(&f) } else { ("tool_use", Value::Null) };
                         send_event(&tx, "message_delta", &json!({ "type": "message_delta",
                             "delta": { "stop_reason": reason, "stop_sequence": sequence },
                             "usage": { "output_tokens": u.completion, "cache_read_input_tokens": u.cached } }));
@@ -257,10 +362,17 @@ async fn messages(state: Rc<State>, body: Value) -> Answer {
         }));
     }
     let (text, finish, usage) = collect(outs).await?;
-    let (reason, sequence) = anthropic_finish(&finish);
+    let (text, calls) = if use_tools { split_all(&text) } else { (text, vec![]) };
+    let mut content = vec![];
+    if !text.is_empty() || calls.is_empty() {
+        content.push(json!({ "type": "text", "text": text }));
+    }
+    for (i, c) in calls.iter().enumerate() {
+        content.push(json!({ "type": "tool_use", "id": format!("toolu_{}_{i}", unique()), "name": c.name, "input": c.arguments }));
+    }
+    let (reason, sequence) = if calls.is_empty() { anthropic_finish(&finish) } else { ("tool_use", Value::Null) };
     Ok(json_response(json!({
-        "id": id, "type": "message", "role": "assistant", "model": model,
-        "content": [{ "type": "text", "text": text }],
+        "id": id, "type": "message", "role": "assistant", "model": model, "content": content,
         "stop_reason": reason, "stop_sequence": sequence,
         "usage": { "input_tokens": usage.prompt, "output_tokens": usage.completion,
                    "cache_read_input_tokens": usage.cached },
@@ -268,7 +380,7 @@ async fn messages(state: Rc<State>, body: Value) -> Answer {
 }
 
 fn count_tokens(state: &State, body: Value) -> Answer {
-    let prompt = anthropic_prompt(state, &body)?;
+    let (prompt, _) = anthropic_prompt(state, &body)?;
     let n = state.text.encode(&prompt).map_err(bad)?.len();
     Ok(json_response(json!({ "input_tokens": n })))
 }
@@ -309,7 +421,6 @@ fn content_text(content: &Value) -> Result<String, (StatusCode, String)> {
             for b in blocks {
                 match b["type"].as_str() {
                     Some("text") => out.push_str(b["text"].as_str().unwrap_or_default()),
-                    Some("tool_result") => out.push_str(&content_text(&b["content"])?),
                     Some("image") | Some("image_url") => {
                         return Err(bad("this model doesn't accept images"));
                     }
@@ -414,4 +525,13 @@ fn now() -> u64 {
 fn unique() -> String {
     let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     format!("{nanos:x}")
+}
+
+/// Splits finished text into its plain text and its tool calls.
+fn split_all(text: &str) -> (String, Vec<ToolCall>) {
+    let mut split = Splitter::default();
+    let mut out = split.push(text);
+    let (rest, calls) = split.finish();
+    out.push_str(&rest);
+    (out.trim().to_string(), calls)
 }

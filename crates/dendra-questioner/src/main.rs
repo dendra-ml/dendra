@@ -5,6 +5,7 @@
 mod api;
 mod generate;
 mod text;
+mod tools;
 
 use std::rc::Rc;
 

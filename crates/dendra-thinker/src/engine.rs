@@ -51,48 +51,83 @@ pub fn spawn(model: Qwen3, end_tokens: Vec<u32>, cpu: Option<usize>) -> flume::S
                 pin_to_cpu(cpu);
             }
             let context = model.config().max_position_embeddings;
+            let mut last = Cached::default();
             // Parked here, using no CPU, while there is no work.
             while let Ok(job) = jobs.recv() {
-                run(&model, &end_tokens, context, job);
+                last = run(&model, &end_tokens, context, job, last);
             }
         })
         .expect("can start the engine thread");
     inbox
 }
 
-fn run(model: &Qwen3, end_tokens: &[u32], context: usize, job: Job) {
+/// Prompts run in pieces of this many tokens, so attention never holds one huge matrix.
+const PREFILL_CHUNK: usize = 512;
+
+/// The KV cache of the last request, and the tokens it holds. A new request that starts
+/// the same way (the next turn of a conversation) reuses it: a one-entry prefix cache.
+#[derive(Default)]
+struct Cached {
+    tokens: Vec<u32>,
+    cache: KvCache,
+}
+
+fn run(model: &Qwen3, end_tokens: &[u32], context: usize, job: Job, last: Cached) -> Cached {
     let prompt_tokens = job.prompt.len() as u32;
-    let done = |reason, completion_tokens| Event::Done {
-        reason,
-        prompt_tokens,
-        completion_tokens,
-        cached_tokens: 0,
-    };
     if job.prompt.is_empty() || job.prompt.len() >= context {
-        let _ = job.events.send(done(Reason::Length, 0));
-        return;
+        let _ = job.events.send(Event::Done {
+            reason: Reason::Length,
+            prompt_tokens,
+            completion_tokens: 0,
+            cached_tokens: 0,
+        });
+        return last;
     }
+
+    // Reuse the longest shared start, but always run at least the prompt's last token.
+    let Cached { mut tokens, mut cache } = last;
+    let shared = tokens.iter().zip(&job.prompt).take_while(|(a, b)| a == b).count();
+    let reused = shared.min(job.prompt.len() - 1);
+    if reused == 0 {
+        cache = KvCache::default();
+    } else {
+        cache.truncate(reused);
+    }
+    tokens.truncate(reused);
+    let cached_tokens = reused as u32;
+    let done = |reason, completion_tokens| Event::Done { reason, prompt_tokens, completion_tokens, cached_tokens };
+
+    let mut logits = Vec::new();
+    for chunk in job.prompt[reused..].chunks(PREFILL_CHUNK) {
+        logits = model.forward(chunk, &mut cache);
+        tokens.extend_from_slice(chunk);
+        if job.events.is_disconnected() {
+            return Cached { tokens, cache };
+        }
+    }
+
     let mut rng = Rng::new(job.sampling.seed);
-    let mut cache = KvCache::default();
-    let mut logits = model.forward(&job.prompt, &mut cache);
     let mut generated = 0u32;
     loop {
         let token = sample(&mut logits, job.sampling, &mut rng);
         generated += 1;
         // A closed channel means the questioner gave up on this request.
         if job.events.send(Event::Tokens(vec![token])).is_err() {
-            return;
+            break;
         }
         if end_tokens.contains(&token) || job.stop_tokens.contains(&token) {
             let _ = job.events.send(done(Reason::Stop, generated));
-            return;
+            break;
         }
         if generated >= job.max_tokens || cache.len() + 1 >= context {
             let _ = job.events.send(done(Reason::Length, generated));
-            return;
+            break;
         }
         logits = model.forward(&[token], &mut cache);
+        tokens.push(token);
     }
+    // `tokens` lists exactly what `cache` holds.
+    Cached { tokens, cache }
 }
 
 /// Picks a token: greedy at temperature 0, otherwise top-k, then top-p, then a weighted draw.

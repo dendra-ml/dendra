@@ -23,11 +23,12 @@ impl Text {
     }
 
     /// Renders chat messages (`[{role, content}]`) into the model's prompt.
-    pub fn render(&self, messages: &[Value], enable_thinking: bool) -> Result<String, String> {
+    pub fn render(&self, messages: &[Value], tools: &[Value], enable_thinking: bool) -> Result<String, String> {
         let template = self.env.get_template("chat").map_err(|e| e.to_string())?;
         template
             .render(context! {
                 messages => messages,
+                tools => if tools.is_empty() { None } else { Some(tools) },
                 add_generation_prompt => true,
                 enable_thinking => enable_thinking,
             })
