@@ -94,11 +94,36 @@ struct Layer {
     down_proj: Linear,
 }
 
-/// The keys and values of one sequence, per layer: `[1, kv_heads, seq, head_dim]`.
+/// The keys and values of one sequence, per layer, in buffers `[1, kv_heads, capacity, head_dim]`
+/// that new positions are written into. Only the first `len` positions are valid.
 #[derive(Default)]
 pub struct KvCache {
     layers: Vec<Option<(Tensor<4>, Tensor<4>)>>,
     len: usize,
+}
+
+/// Buffers grow by doubling, at least to this many positions.
+const MIN_CAPACITY: usize = 512;
+
+/// Writes `new` (`[1, h, seq, d]`) at position `at` of `buf`, growing it if needed, and returns
+/// the buffer and a view of its first `at + seq` positions.
+fn append(buf: Option<Tensor<4>>, new: Tensor<4>, at: usize) -> (Tensor<4>, Tensor<4>) {
+    let [b, h, seq, d] = new.dims();
+    let end = at + seq;
+    let buf = match buf {
+        Some(buf) if buf.dims()[2] >= end => buf,
+        old => {
+            let capacity = end.max(MIN_CAPACITY).next_power_of_two();
+            let grown = Tensor::<4>::zeros([b, h, capacity, d], &new.device());
+            match old {
+                Some(old) if at > 0 => grown.slice_assign([0..b, 0..h, 0..at, 0..d], old.narrow(2, 0, at)),
+                _ => grown,
+            }
+        }
+    };
+    let buf = buf.slice_assign([0..b, 0..h, at..end, 0..d], new);
+    let view = buf.clone().narrow(2, 0, end);
+    (buf, view)
 }
 
 impl KvCache {
@@ -113,14 +138,8 @@ impl KvCache {
 
     /// Keeps only the first `len` positions.
     pub fn truncate(&mut self, len: usize) {
-        if len >= self.len {
-            return;
-        }
-        for (k, v) in self.layers.iter_mut().flatten() {
-            *k = k.clone().narrow(2, 0, len);
-            *v = v.clone().narrow(2, 0, len);
-        }
-        self.len = len;
+        // Positions past `len` are simply overwritten later.
+        self.len = self.len.min(len);
     }
 }
 
@@ -197,7 +216,6 @@ impl Qwen3 {
         );
         let mut x: Tensor<3> = self.embed.clone().select(0, ids).unsqueeze();
         let (cos, sin) = self.rope_tables(start, seq);
-        let groups = c.num_attention_heads / c.num_key_value_heads;
         let options = AttentionModuleOptions {
             is_causal: true,
             causal_alignment: CausalAlignment::BottomRight,
@@ -217,15 +235,14 @@ impl Qwen3 {
             let k = rope(layer.k_norm.forward(k).swap_dims(1, 2), &cos, &sin);
             let v = v.swap_dims(1, 2);
             prof.mark("qk norm + rope", &k);
-            let (k, v) = match slot.take() {
-                Some((pk, pv)) => (Tensor::cat(vec![pk, k], 2), Tensor::cat(vec![pv, v], 2)),
-                None => (k, v),
+            let (kb, vb) = match slot.take() {
+                Some((kb, vb)) => (Some(kb), Some(vb)),
+                None => (None, None),
             };
-            *slot = Some((k.clone(), v.clone()));
+            let (kb, k) = append(kb, k, start);
+            let (vb, v) = append(vb, v, start);
+            *slot = Some((kb, vb));
             prof.mark("kv cat", &v);
-            let k = repeat_kv(k, groups);
-            let v = repeat_kv(v, groups);
-            prof.mark("repeat kv", &v);
             let a = attention(q, k, v, None, None, None, options);
             prof.mark("attention", &a);
             let a = a.swap_dims(1, 2).reshape([1, seq, c.num_attention_heads * c.head_dim]);
@@ -272,15 +289,6 @@ fn rope(x: Tensor<4>, cos: &Tensor<4>, sin: &Tensor<4>) -> Tensor<4> {
     let x2 = x.clone().narrow(3, d / 2, d / 2);
     let rotated = Tensor::cat(vec![x2.neg(), x1], 3);
     x * cos.clone() + rotated * sin.clone()
-}
-
-/// Repeats each key/value head `groups` times for grouped-query attention.
-fn repeat_kv(x: Tensor<4>, groups: usize) -> Tensor<4> {
-    if groups == 1 {
-        return x;
-    }
-    let [b, h, s, d] = x.dims();
-    x.unsqueeze_dim::<5>(2).expand([b, h, groups, s, d]).reshape([b, h * groups, s, d])
 }
 
 /// Index of the largest logit.

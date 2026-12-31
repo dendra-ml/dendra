@@ -1,4 +1,4 @@
-//! `dendra-questioner [--listen <addr>] [--thinker <url>]`
+//! `dendra-questioner [--listen <addr>] [--thinker <url>] [--default-temperature <t>]`
 //!
 //! Serves the OpenAI and Anthropic APIs over HTTP and asks the thinker for tokens over gRPC.
 
@@ -22,17 +22,23 @@ pub struct State {
     pub client: ThinkerClient<Channel>,
     pub text: text::Text,
     pub info: ModelInfo,
+    /// For requests that don't say. Small models call tools more reliably when it is low.
+    pub default_temperature: f32,
 }
 
 #[compio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut listen = "127.0.0.1:8080".to_string();
     let mut thinker = "http://127.0.0.1:50061".to_string();
+    let mut default_temperature = 0.7;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--listen" => listen = args.next().ok_or("--listen needs an address")?,
             "--thinker" => thinker = args.next().ok_or("--thinker needs a URL")?,
+            "--default-temperature" => {
+                default_temperature = args.next().ok_or("--default-temperature needs a number")?.parse()?
+            }
             other => return Err(format!("unknown argument {other}").into()),
         }
     }
@@ -42,7 +48,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let info = client.model(ModelRequest {}).await?.into_inner();
     let text = text::Text::new(&info.tokenizer_json, &info.chat_template)?;
     eprintln!("dendra-questioner: model {} from {thinker}, context {}", info.name, info.context_length);
-    let state = Rc::new(State { client, text, info });
+    let state = Rc::new(State { client, text, info, default_temperature });
 
     let listener = TcpListener::bind(&listen).await?;
     eprintln!("dendra-questioner: listening on http://{listen}");

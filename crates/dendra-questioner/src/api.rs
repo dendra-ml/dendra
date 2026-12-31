@@ -466,7 +466,7 @@ fn generation(state: &State, body: &Value, prompt: &str, stop: Vec<String>) -> R
     Ok(Generation {
         prompt,
         sampling: Sampling {
-            temperature: f("temperature", 0.7),
+            temperature: f("temperature", state.default_temperature),
             top_p: f("top_p", 0.8),
             top_k: body["top_k"].as_u64().unwrap_or(20) as u32,
             seed: body["seed"].as_u64(),
