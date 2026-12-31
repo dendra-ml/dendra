@@ -95,7 +95,7 @@ async fn chat_completions(state: Rc<State>, body: Value) -> Answer {
     let thinking = body["chat_template_kwargs"]["enable_thinking"].as_bool().unwrap_or_else(|| {
         body["reasoning_effort"].as_str().is_some_and(|e| e != "none" && e != "minimal")
     });
-    let prompt = state.text.render(&messages, &tools, thinking).map_err(bad)?;
+    let prompt = state.text.render(&one_system_message(messages), &tools, thinking).map_err(bad)?;
     let g = generation(&state, &body, &prompt, openai_stops(&body["stop"]))?;
     let id = format!("chatcmpl-{}", unique());
     let model = state.info.name.clone();
@@ -286,7 +286,7 @@ fn anthropic_prompt(state: &State, body: &Value) -> Result<(String, bool), (Stat
         })
         .unwrap_or_default();
     let thinking = body["thinking"]["type"].as_str() == Some("enabled");
-    let prompt = state.text.render(&messages, &tools, thinking).map_err(bad)?;
+    let prompt = state.text.render(&one_system_message(messages), &tools, thinking).map_err(bad)?;
     if let Some(dir) = std::env::var_os("DENDRA_DUMP_DIR") {
         // For debugging: the exact prompt the model sees.
         let _ = std::fs::write(std::path::Path::new(&dir).join(format!("prompt-{}.txt", unique())), &prompt);
@@ -606,5 +606,37 @@ mod tests {
         assert_eq!(a, "You are a Claude agent.");
         assert_eq!(a, b);
         assert_eq!(without_billing_header("You are helpful."), "You are helpful.");
+    }
+}
+
+/// Moves every system message into one at the start. Qwen's template, like its training,
+/// expects a single leading system message; Claude Code also sends its environment notes as
+/// a system message after the user's, which small models then answer instead of the user.
+fn one_system_message(messages: Vec<Value>) -> Vec<Value> {
+    let (system, rest): (Vec<Value>, Vec<Value>) =
+        messages.into_iter().partition(|m| m["role"].as_str() == Some("system"));
+    if system.is_empty() {
+        return rest;
+    }
+    let text: Vec<&str> = system.iter().filter_map(|m| m["content"].as_str()).filter(|s| !s.is_empty()).collect();
+    let mut out = vec![json!({ "role": "system", "content": text.join("\n\n") })];
+    out.extend(rest);
+    out
+}
+
+#[cfg(test)]
+mod system_tests {
+    use serde_json::json;
+
+    use super::one_system_message;
+
+    #[test]
+    fn later_system_messages_join_the_first() {
+        let out = one_system_message(vec![
+            json!({"role": "system", "content": "A"}),
+            json!({"role": "user", "content": "hi"}),
+            json!({"role": "system", "content": "B"}),
+        ]);
+        assert_eq!(out, vec![json!({"role": "system", "content": "A\n\nB"}), json!({"role": "user", "content": "hi"})]);
     }
 }
