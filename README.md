@@ -4,7 +4,7 @@
 
 <h2 align="center">dendra</h2>
 
-**An LLM inference engine in Rust.**
+**An LLM inference engine.**
 
 <p align="center">
   <a href="https://github.com/dendra-ml/dendra/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-white.svg" alt="License"></a>
