@@ -1,0 +1,417 @@
+//! The HTTP APIs: OpenAI (chat completions, completions, models) and Anthropic (messages,
+//! count_tokens). Both become the same token request for the thinker.
+
+use std::{convert::Infallible, rc::Rc, time::SystemTime};
+
+use bytes::Bytes;
+use dendra_proto::Sampling;
+use futures_util::StreamExt;
+use http::{Method, Request, Response, StatusCode, header};
+use http_body_util::{BodyExt, Full, StreamBody, combinators::UnsyncBoxBody};
+use hyper::body::{Frame, Incoming};
+use serde_json::{Value, json};
+
+use crate::{
+    State,
+    generate::{self, Finish, Generation, Out, Usage},
+};
+
+pub type Body = UnsyncBoxBody<Bytes, Infallible>;
+
+/// The largest request body we read.
+const MAX_BODY: usize = 32 << 20;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Api {
+    OpenAi,
+    Anthropic,
+}
+
+pub async fn handle(state: Rc<State>, request: Request<Incoming>) -> Result<Response<Body>, Infallible> {
+    let path = request.uri().path().to_string();
+    let method = request.method().clone();
+    let api = if path.starts_with("/v1/messages") { Api::Anthropic } else { Api::OpenAi };
+    let response = match (method, path.as_str()) {
+        (Method::GET, "/health") => Ok(text(StatusCode::OK, "ok\n")),
+        (Method::GET, "/v1/models") => models(&state),
+        (Method::POST, p) => match read_json(request).await {
+            Ok(body) => match p {
+                "/v1/chat/completions" => chat_completions(state, body).await,
+                "/v1/completions" => completions(state, body).await,
+                "/v1/messages" => messages(state, body).await,
+                "/v1/messages/count_tokens" => count_tokens(&state, body),
+                "/tokenize" => tokenize(&state, body),
+                "/detokenize" => detokenize(&state, body),
+                _ => Err(not_found()),
+            },
+            Err(e) => Err((StatusCode::BAD_REQUEST, e)),
+        },
+        _ => Err(not_found()),
+    };
+    Ok(response.unwrap_or_else(|(status, message)| error(api, status, &message)))
+}
+
+type Answer = Result<Response<Body>, (StatusCode, String)>;
+
+fn not_found() -> (StatusCode, String) {
+    (StatusCode::NOT_FOUND, "no such endpoint".into())
+}
+
+fn bad(message: impl Into<String>) -> (StatusCode, String) {
+    (StatusCode::BAD_REQUEST, message.into())
+}
+
+async fn read_json(request: Request<Incoming>) -> Result<Value, String> {
+    let body = http_body_util::Limited::new(request.into_body(), MAX_BODY)
+        .collect()
+        .await
+        .map_err(|e| format!("reading the body: {e}"))?
+        .to_bytes();
+    serde_json::from_slice(&body).map_err(|e| format!("the body is not JSON: {e}"))
+}
+
+fn models(state: &State) -> Answer {
+    Ok(json_response(json!({
+        "object": "list",
+        "data": [{ "id": state.info.name, "object": "model", "created": now(), "owned_by": "dendra" }],
+    })))
+}
+
+// ---- OpenAI -------------------------------------------------------------------------------
+
+async fn chat_completions(state: Rc<State>, body: Value) -> Answer {
+    let mut messages = vec![];
+    for m in body["messages"].as_array().ok_or_else(|| bad("messages is required"))? {
+        let role = m["role"].as_str().unwrap_or("user");
+        let role = if role == "developer" { "system" } else { role };
+        messages.push(json!({ "role": role, "content": content_text(&m["content"])? }));
+    }
+    let thinking = body["chat_template_kwargs"]["enable_thinking"].as_bool().unwrap_or_else(|| {
+        body["reasoning_effort"].as_str().is_some_and(|e| e != "none" && e != "minimal")
+    });
+    let prompt = state.text.render(&messages, thinking).map_err(bad)?;
+    let g = generation(&state, &body, &prompt, openai_stops(&body["stop"]))?;
+    let id = format!("chatcmpl-{}", unique());
+    let model = state.info.name.clone();
+    let usage_in_stream = body["stream_options"]["include_usage"].as_bool().unwrap_or(false);
+    let outs = generate::start(state, g);
+
+    if body["stream"].as_bool().unwrap_or(false) {
+        let created = now();
+        let chunk = move |delta: Value, finish: Value| {
+            json!({ "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
+                    "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }] })
+        };
+        return Ok(sse(move |tx| async move {
+            send_data(&tx, &chunk(json!({ "role": "assistant", "content": "" }), Value::Null));
+            while let Ok(out) = outs.recv_async().await {
+                match out {
+                    Out::Text(t) => send_data(&tx, &chunk(json!({ "content": t }), Value::Null)),
+                    Out::Finish(f, u) => {
+                        send_data(&tx, &chunk(json!({}), json!(openai_finish(&f))));
+                        if usage_in_stream {
+                            let mut last = chunk(json!({}), Value::Null);
+                            last["choices"] = json!([]);
+                            last["usage"] = openai_usage(u);
+                            send_data(&tx, &last);
+                        }
+                        break;
+                    }
+                    Out::Error(e) => {
+                        send_data(&tx, &json!({ "error": { "message": e, "type": "server_error" } }));
+                        break;
+                    }
+                }
+            }
+            let _ = tx.send(Bytes::from_static(b"data: [DONE]\n\n"));
+        }));
+    }
+    let (text, finish, usage) = collect(outs).await?;
+    Ok(json_response(json!({
+        "id": id, "object": "chat.completion", "created": now(), "model": model,
+        "choices": [{ "index": 0, "message": { "role": "assistant", "content": text },
+                      "finish_reason": openai_finish(&finish) }],
+        "usage": openai_usage(usage),
+    })))
+}
+
+async fn completions(state: Rc<State>, body: Value) -> Answer {
+    let prompt = match &body["prompt"] {
+        Value::String(s) => s.clone(),
+        Value::Array(a) if a.len() == 1 && a[0].is_string() => a[0].as_str().unwrap_or_default().to_string(),
+        _ => return Err(bad("prompt must be a string")),
+    };
+    let g = generation(&state, &body, &prompt, openai_stops(&body["stop"]))?;
+    let id = format!("cmpl-{}", unique());
+    let model = state.info.name.clone();
+    let outs = generate::start(state, g);
+    if body["stream"].as_bool().unwrap_or(false) {
+        let created = now();
+        let chunk = move |text: &str, finish: Value| {
+            json!({ "id": id, "object": "text_completion", "created": created, "model": model,
+                    "choices": [{ "index": 0, "text": text, "finish_reason": finish }] })
+        };
+        return Ok(sse(move |tx| async move {
+            while let Ok(out) = outs.recv_async().await {
+                match out {
+                    Out::Text(t) => send_data(&tx, &chunk(&t, Value::Null)),
+                    Out::Finish(f, _) => {
+                        send_data(&tx, &chunk("", json!(openai_finish(&f))));
+                        break;
+                    }
+                    Out::Error(e) => {
+                        send_data(&tx, &json!({ "error": { "message": e, "type": "server_error" } }));
+                        break;
+                    }
+                }
+            }
+            let _ = tx.send(Bytes::from_static(b"data: [DONE]\n\n"));
+        }));
+    }
+    let (text, finish, usage) = collect(outs).await?;
+    Ok(json_response(json!({
+        "id": id, "object": "text_completion", "created": now(), "model": model,
+        "choices": [{ "index": 0, "text": text, "finish_reason": openai_finish(&finish) }],
+        "usage": openai_usage(usage),
+    })))
+}
+
+fn openai_stops(stop: &Value) -> Vec<String> {
+    match stop {
+        Value::String(s) => vec![s.clone()],
+        Value::Array(a) => a.iter().filter_map(|s| s.as_str().map(String::from)).collect(),
+        _ => vec![],
+    }
+}
+
+fn openai_finish(f: &Finish) -> &'static str {
+    match f {
+        Finish::End | Finish::StopString(_) => "stop",
+        Finish::Length => "length",
+    }
+}
+
+fn openai_usage(u: Usage) -> Value {
+    json!({ "prompt_tokens": u.prompt, "completion_tokens": u.completion,
+            "total_tokens": u.prompt + u.completion,
+            "prompt_tokens_details": { "cached_tokens": u.cached } })
+}
+
+// ---- Anthropic ----------------------------------------------------------------------------
+
+fn anthropic_prompt(state: &State, body: &Value) -> Result<String, (StatusCode, String)> {
+    let mut messages = vec![];
+    let system = content_text(&body["system"])?;
+    if !system.is_empty() {
+        messages.push(json!({ "role": "system", "content": system }));
+    }
+    for m in body["messages"].as_array().ok_or_else(|| bad("messages is required"))? {
+        let role = m["role"].as_str().unwrap_or("user");
+        messages.push(json!({ "role": role, "content": content_text(&m["content"])? }));
+    }
+    let thinking = body["thinking"]["type"].as_str() == Some("enabled");
+    state.text.render(&messages, thinking).map_err(bad)
+}
+
+async fn messages(state: Rc<State>, body: Value) -> Answer {
+    let prompt = anthropic_prompt(&state, &body)?;
+    let stops: Vec<String> = body["stop_sequences"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    let g = generation(&state, &body, &prompt, stops)?;
+    let input_tokens = g.prompt.len();
+    let id = format!("msg_{}", unique());
+    let model = body["model"].as_str().unwrap_or(&state.info.name).to_string();
+    let outs = generate::start(state, g);
+
+    if body["stream"].as_bool().unwrap_or(false) {
+        return Ok(sse(move |tx| async move {
+            send_event(&tx, "message_start", &json!({ "type": "message_start", "message": {
+                "id": id, "type": "message", "role": "assistant", "model": model, "content": [],
+                "stop_reason": null, "stop_sequence": null,
+                "usage": { "input_tokens": input_tokens, "output_tokens": 0 } } }));
+            send_event(&tx, "content_block_start", &json!({ "type": "content_block_start", "index": 0,
+                "content_block": { "type": "text", "text": "" } }));
+            while let Ok(out) = outs.recv_async().await {
+                match out {
+                    Out::Text(t) => send_event(&tx, "content_block_delta", &json!({
+                        "type": "content_block_delta", "index": 0,
+                        "delta": { "type": "text_delta", "text": t } })),
+                    Out::Finish(f, u) => {
+                        let (reason, sequence) = anthropic_finish(&f);
+                        send_event(&tx, "content_block_stop", &json!({ "type": "content_block_stop", "index": 0 }));
+                        send_event(&tx, "message_delta", &json!({ "type": "message_delta",
+                            "delta": { "stop_reason": reason, "stop_sequence": sequence },
+                            "usage": { "output_tokens": u.completion, "cache_read_input_tokens": u.cached } }));
+                        send_event(&tx, "message_stop", &json!({ "type": "message_stop" }));
+                        break;
+                    }
+                    Out::Error(e) => {
+                        send_event(&tx, "error", &json!({ "type": "error",
+                            "error": { "type": "api_error", "message": e } }));
+                        break;
+                    }
+                }
+            }
+        }));
+    }
+    let (text, finish, usage) = collect(outs).await?;
+    let (reason, sequence) = anthropic_finish(&finish);
+    Ok(json_response(json!({
+        "id": id, "type": "message", "role": "assistant", "model": model,
+        "content": [{ "type": "text", "text": text }],
+        "stop_reason": reason, "stop_sequence": sequence,
+        "usage": { "input_tokens": usage.prompt, "output_tokens": usage.completion,
+                   "cache_read_input_tokens": usage.cached },
+    })))
+}
+
+fn count_tokens(state: &State, body: Value) -> Answer {
+    let prompt = anthropic_prompt(state, &body)?;
+    let n = state.text.encode(&prompt).map_err(bad)?.len();
+    Ok(json_response(json!({ "input_tokens": n })))
+}
+
+fn anthropic_finish(f: &Finish) -> (&'static str, Value) {
+    match f {
+        Finish::End => ("end_turn", Value::Null),
+        Finish::Length => ("max_tokens", Value::Null),
+        Finish::StopString(s) => ("stop_sequence", json!(s)),
+    }
+}
+
+// ---- Shared -------------------------------------------------------------------------------
+
+fn tokenize(state: &State, body: Value) -> Answer {
+    let text = body["prompt"].as_str().or(body["text"].as_str()).ok_or_else(|| bad("prompt is required"))?;
+    let tokens = state.text.encode(text).map_err(bad)?;
+    Ok(json_response(json!({ "count": tokens.len(), "tokens": tokens })))
+}
+
+fn detokenize(state: &State, body: Value) -> Answer {
+    let ids: Vec<u32> = body["tokens"]
+        .as_array()
+        .ok_or_else(|| bad("tokens is required"))?
+        .iter()
+        .filter_map(|v| v.as_u64().map(|v| v as u32))
+        .collect();
+    Ok(json_response(json!({ "prompt": state.text.decode(&ids) })))
+}
+
+/// The text of a message's content: a string, or text blocks. Images aren't supported yet.
+fn content_text(content: &Value) -> Result<String, (StatusCode, String)> {
+    match content {
+        Value::Null => Ok(String::new()),
+        Value::String(s) => Ok(s.clone()),
+        Value::Array(blocks) => {
+            let mut out = String::new();
+            for b in blocks {
+                match b["type"].as_str() {
+                    Some("text") => out.push_str(b["text"].as_str().unwrap_or_default()),
+                    Some("tool_result") => out.push_str(&content_text(&b["content"])?),
+                    Some("image") | Some("image_url") => {
+                        return Err(bad("this model doesn't accept images"));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(out)
+        }
+        _ => Err(bad("content must be a string or a list of blocks")),
+    }
+}
+
+fn generation(state: &State, body: &Value, prompt: &str, stop: Vec<String>) -> Result<Generation, (StatusCode, String)> {
+    let prompt = state.text.encode(prompt).map_err(bad)?;
+    if prompt.len() as u32 >= state.info.context_length {
+        return Err(bad(format!(
+            "the prompt has {} tokens; the model's context is {}",
+            prompt.len(),
+            state.info.context_length
+        )));
+    }
+    let max_tokens = body["max_completion_tokens"]
+        .as_u64()
+        .or(body["max_tokens"].as_u64())
+        .unwrap_or(1024) as u32;
+    let f = |k: &str, default: f32| body[k].as_f64().map(|v| v as f32).unwrap_or(default);
+    Ok(Generation {
+        prompt,
+        sampling: Sampling {
+            temperature: f("temperature", 0.7),
+            top_p: f("top_p", 0.8),
+            top_k: body["top_k"].as_u64().unwrap_or(20) as u32,
+            seed: body["seed"].as_u64(),
+        },
+        max_tokens,
+        stop,
+    })
+}
+
+async fn collect(outs: flume::Receiver<Out>) -> Result<(String, Finish, Usage), (StatusCode, String)> {
+    let mut text = String::new();
+    while let Ok(out) = outs.recv_async().await {
+        match out {
+            Out::Text(t) => text.push_str(&t),
+            Out::Finish(f, u) => return Ok((text, f, u)),
+            Out::Error(e) => return Err((StatusCode::BAD_GATEWAY, e)),
+        }
+    }
+    Err((StatusCode::BAD_GATEWAY, "the generation stopped early".into()))
+}
+
+/// A server-sent events response, written by `fill` on a task of its own.
+fn sse<F, Fut>(fill: F) -> Response<Body>
+where
+    F: FnOnce(flume::Sender<Bytes>) -> Fut,
+    Fut: Future<Output = ()> + 'static,
+{
+    let (tx, rx) = flume::unbounded::<Bytes>();
+    compio::runtime::spawn(fill(tx)).detach();
+    let body = StreamBody::new(rx.into_stream().map(|b| Ok::<_, Infallible>(Frame::data(b))));
+    Response::builder()
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(BodyExt::boxed_unsync(body))
+        .expect("a valid response")
+}
+
+fn send_data(tx: &flume::Sender<Bytes>, value: &Value) {
+    let _ = tx.send(Bytes::from(format!("data: {value}\n\n")));
+}
+
+fn send_event(tx: &flume::Sender<Bytes>, event: &str, value: &Value) {
+    let _ = tx.send(Bytes::from(format!("event: {event}\ndata: {value}\n\n")));
+}
+
+fn json_response(value: Value) -> Response<Body> {
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(value.to_string())).boxed_unsync())
+        .expect("a valid response")
+}
+
+fn text(status: StatusCode, text: &'static str) -> Response<Body> {
+    Response::builder().status(status).body(Full::new(Bytes::from_static(text.as_bytes())).boxed_unsync()).expect("a valid response")
+}
+
+fn error(api: Api, status: StatusCode, message: &str) -> Response<Body> {
+    let kind = if status.is_client_error() { "invalid_request_error" } else { "api_error" };
+    let body = match api {
+        Api::OpenAi => json!({ "error": { "message": message, "type": kind } }),
+        Api::Anthropic => json!({ "type": "error", "error": { "type": kind, "message": message } }),
+    };
+    let mut response = json_response(body);
+    *response.status_mut() = status;
+    response
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn unique() -> String {
+    let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{nanos:x}")
+}

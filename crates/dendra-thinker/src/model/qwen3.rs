@@ -45,7 +45,7 @@ struct Linear {
 impl Linear {
     fn load(w: &Weights, name: &str, device: &Device) -> Result<Self, Error> {
         // Safetensors stores PyTorch's `[d_out, d_in]`.
-        let weight = w.get::<2>(&format!("{name}.weight"), device)?.transpose();
+        let weight = w.get_transposed(&format!("{name}.weight"), device)?;
         Ok(Self { weight })
     }
 
@@ -138,9 +138,9 @@ impl Qwen3 {
         }
         let embed = w.get::<2>("model.embed_tokens.weight", device)?;
         let lm_head = if config.tie_word_embeddings || !w.contains("lm_head.weight") {
-            embed.clone().transpose()
+            w.get_transposed("model.embed_tokens.weight", device)?
         } else {
-            w.get::<2>("lm_head.weight", device)?.transpose()
+            w.get_transposed("lm_head.weight", device)?
         };
         let half = config.head_dim / 2;
         let inv_freq = (0..half)

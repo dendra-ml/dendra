@@ -1,6 +1,8 @@
 //! Dendra's thinker: runs the model and owns the KV cache.
 
+pub mod engine;
 pub mod model;
+pub mod service;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

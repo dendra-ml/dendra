@@ -1,0 +1,68 @@
+syntax = "proto3";
+
+package dendra.thinker.v1;
+
+// The thinker runs the model. It works on token IDs only: the questioner turns text and
+// API formats into tokens and back.
+service Thinker {
+  // Generates tokens after a prompt. Closing the stream cancels the request.
+  rpc Generate(GenerateRequest) returns (stream GenerateEvent);
+  // What the questioner needs to talk to this model.
+  rpc Model(ModelRequest) returns (ModelInfo);
+}
+
+message GenerateRequest {
+  repeated uint32 prompt = 1;
+  Sampling sampling = 2;
+  // Stop after any of these tokens, besides the model's own end tokens.
+  repeated uint32 stop_tokens = 3;
+  uint32 max_tokens = 4;
+}
+
+message Sampling {
+  // 0 picks the most likely token.
+  float temperature = 1;
+  // 0 or 1 turns it off.
+  float top_p = 2;
+  // 0 turns it off.
+  uint32 top_k = 3;
+  optional uint64 seed = 4;
+}
+
+message GenerateEvent {
+  oneof event {
+    Tokens tokens = 1;
+    Done done = 2;
+  }
+}
+
+// Tokens generated since the last event.
+message Tokens {
+  repeated uint32 ids = 1;
+}
+
+message Done {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    // An end token or a stop token.
+    STOP = 1;
+    // max_tokens, or the context is full.
+    LENGTH = 2;
+  }
+  Reason reason = 1;
+  uint32 prompt_tokens = 2;
+  uint32 completion_tokens = 3;
+  uint32 cached_tokens = 4;
+}
+
+message ModelRequest {}
+
+message ModelInfo {
+  string name = 1;
+  // tokenizer.json, as the model ships it.
+  string tokenizer_json = 2;
+  // The Jinja chat template from tokenizer_config.json.
+  string chat_template = 3;
+  repeated uint32 end_tokens = 4;
+  uint32 context_length = 5;
+}

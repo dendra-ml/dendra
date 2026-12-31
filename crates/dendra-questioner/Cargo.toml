@@ -1,0 +1,21 @@
+[package]
+name = "dendra-questioner"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+bytes = "1"
+compio = { workspace = true, features = ["net", "runtime"] }
+cyper-core = "0.9"
+dendra-proto.workspace = true
+flume.workspace = true
+futures-util.workspace = true
+grpc-compio.workspace = true
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+minijinja = { version = "2", features = ["json", "loop_controls"] }
+minijinja-contrib = { version = "2", features = ["pycompat"] }
+serde_json.workspace = true
+tokenizers = "0.22"

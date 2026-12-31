@@ -1,0 +1,12 @@
+[package]
+name = "dendra-proto"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+grpc-compio.workspace = true
+prost.workspace = true
+
+[build-dependencies]
+grpc-compio-build.workspace = true
