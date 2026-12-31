@@ -1,0 +1,262 @@
+//! Qwen3 dense models (0.6B–32B), following Hugging Face's `Qwen3ForCausalLM`.
+
+use std::path::Path;
+
+use burn::tensor::{
+    Device, Int, Tensor, TensorData,
+    activation::silu,
+    module::attention,
+    ops::{AttentionModuleOptions, CausalAlignment},
+};
+use serde::Deserialize;
+
+use super::Weights;
+use crate::Error;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Config {
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub rms_norm_eps: f64,
+    pub rope_theta: f64,
+    pub vocab_size: usize,
+    pub max_position_embeddings: usize,
+    #[serde(default)]
+    pub tie_word_embeddings: bool,
+}
+
+impl Config {
+    pub fn load(dir: &Path) -> Result<Self, Error> {
+        let path = dir.join("config.json");
+        let text = std::fs::read_to_string(&path).map_err(|e| Error::Io(path.display().to_string(), e))?;
+        serde_json::from_str(&text).map_err(|e| Error::Config(e.to_string()))
+    }
+}
+
+/// A linear layer stored as `[d_in, d_out]`, so `forward` is one matmul.
+struct Linear {
+    weight: Tensor<2>,
+}
+
+impl Linear {
+    fn load(w: &Weights, name: &str, device: &Device) -> Result<Self, Error> {
+        // Safetensors stores PyTorch's `[d_out, d_in]`.
+        let weight = w.get::<2>(&format!("{name}.weight"), device)?.transpose();
+        Ok(Self { weight })
+    }
+
+    fn forward(&self, x: Tensor<3>) -> Tensor<3> {
+        x.matmul(self.weight.clone().unsqueeze())
+    }
+}
+
+/// Root-mean-square norm over the last dimension.
+struct RmsNorm {
+    weight: Tensor<1>,
+    eps: f64,
+}
+
+impl RmsNorm {
+    fn load(w: &Weights, name: &str, eps: f64, device: &Device) -> Result<Self, Error> {
+        Ok(Self { weight: w.get::<1>(&format!("{name}.weight"), device)?, eps })
+    }
+
+    fn forward<const D: usize>(&self, x: Tensor<D>) -> Tensor<D> {
+        let rms = (x.clone().square().mean_dim(D - 1) + self.eps).sqrt();
+        (x / rms) * self.weight.clone().unsqueeze()
+    }
+}
+
+struct Layer {
+    input_norm: RmsNorm,
+    q_proj: Linear,
+    k_proj: Linear,
+    v_proj: Linear,
+    o_proj: Linear,
+    q_norm: RmsNorm,
+    k_norm: RmsNorm,
+    post_norm: RmsNorm,
+    gate_proj: Linear,
+    up_proj: Linear,
+    down_proj: Linear,
+}
+
+/// The keys and values of one sequence, per layer: `[1, kv_heads, seq, head_dim]`.
+#[derive(Default)]
+pub struct KvCache {
+    layers: Vec<Option<(Tensor<4>, Tensor<4>)>>,
+    len: usize,
+}
+
+impl KvCache {
+    /// How many positions the cache holds.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+pub struct Qwen3 {
+    config: Config,
+    embed: Tensor<2>,
+    layers: Vec<Layer>,
+    norm: RmsNorm,
+    lm_head: Tensor<2>,
+    inv_freq: Vec<f32>,
+    device: Device,
+}
+
+impl Qwen3 {
+    /// Loads `config.json` and `model.safetensors` from a model directory.
+    pub fn load(dir: &Path, device: &Device) -> Result<Self, Error> {
+        let config = Config::load(dir)?;
+        let w = Weights::open(&dir.join("model.safetensors"))?;
+        let eps = config.rms_norm_eps;
+        let mut layers = Vec::with_capacity(config.num_hidden_layers);
+        for i in 0..config.num_hidden_layers {
+            let p = format!("model.layers.{i}");
+            layers.push(Layer {
+                input_norm: RmsNorm::load(&w, &format!("{p}.input_layernorm"), eps, device)?,
+                q_proj: Linear::load(&w, &format!("{p}.self_attn.q_proj"), device)?,
+                k_proj: Linear::load(&w, &format!("{p}.self_attn.k_proj"), device)?,
+                v_proj: Linear::load(&w, &format!("{p}.self_attn.v_proj"), device)?,
+                o_proj: Linear::load(&w, &format!("{p}.self_attn.o_proj"), device)?,
+                q_norm: RmsNorm::load(&w, &format!("{p}.self_attn.q_norm"), eps, device)?,
+                k_norm: RmsNorm::load(&w, &format!("{p}.self_attn.k_norm"), eps, device)?,
+                post_norm: RmsNorm::load(&w, &format!("{p}.post_attention_layernorm"), eps, device)?,
+                gate_proj: Linear::load(&w, &format!("{p}.mlp.gate_proj"), device)?,
+                up_proj: Linear::load(&w, &format!("{p}.mlp.up_proj"), device)?,
+                down_proj: Linear::load(&w, &format!("{p}.mlp.down_proj"), device)?,
+            });
+        }
+        let embed = w.get::<2>("model.embed_tokens.weight", device)?;
+        let lm_head = if config.tie_word_embeddings || !w.contains("lm_head.weight") {
+            embed.clone().transpose()
+        } else {
+            w.get::<2>("lm_head.weight", device)?.transpose()
+        };
+        let half = config.head_dim / 2;
+        let inv_freq = (0..half)
+            .map(|i| (config.rope_theta.powf(-((2 * i) as f64) / config.head_dim as f64)) as f32)
+            .collect();
+        Ok(Self {
+            norm: RmsNorm::load(&w, "model.norm", eps, device)?,
+            config,
+            embed,
+            layers,
+            lm_head,
+            inv_freq,
+            device: device.clone(),
+        })
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Runs `tokens` after what `cache` holds, appends their keys and values to it, and returns
+    /// the logits of the last token.
+    pub fn forward(&self, tokens: &[u32], cache: &mut KvCache) -> Vec<f32> {
+        let c = &self.config;
+        let seq = tokens.len();
+        let start = cache.len;
+        if cache.layers.is_empty() {
+            cache.layers = (0..c.num_hidden_layers).map(|_| None).collect();
+        }
+        let ids = Tensor::<1, Int>::from_data(
+            TensorData::new(tokens.iter().map(|&t| t as i64).collect(), [seq]),
+            &self.device,
+        );
+        let mut x: Tensor<3> = self.embed.clone().select(0, ids).unsqueeze();
+        let (cos, sin) = self.rope_tables(start, seq);
+        let groups = c.num_attention_heads / c.num_key_value_heads;
+        let options = AttentionModuleOptions {
+            is_causal: true,
+            causal_alignment: CausalAlignment::BottomRight,
+            ..Default::default()
+        };
+
+        for (layer, slot) in self.layers.iter().zip(cache.layers.iter_mut()) {
+            let h = layer.input_norm.forward(x.clone());
+            let q = layer.q_proj.forward(h.clone()).reshape([1, seq, c.num_attention_heads, c.head_dim]);
+            let k = layer.k_proj.forward(h.clone()).reshape([1, seq, c.num_key_value_heads, c.head_dim]);
+            let v = layer.v_proj.forward(h).reshape([1, seq, c.num_key_value_heads, c.head_dim]);
+            let q = rope(layer.q_norm.forward(q).swap_dims(1, 2), &cos, &sin);
+            let k = rope(layer.k_norm.forward(k).swap_dims(1, 2), &cos, &sin);
+            let v = v.swap_dims(1, 2);
+            let (k, v) = match slot.take() {
+                Some((pk, pv)) => (Tensor::cat(vec![pk, k], 2), Tensor::cat(vec![pv, v], 2)),
+                None => (k, v),
+            };
+            *slot = Some((k.clone(), v.clone()));
+            let k = repeat_kv(k, groups);
+            let v = repeat_kv(v, groups);
+            let a = attention(q, k, v, None, None, None, options);
+            let a = a.swap_dims(1, 2).reshape([1, seq, c.num_attention_heads * c.head_dim]);
+            x = x + layer.o_proj.forward(a);
+
+            let h = layer.post_norm.forward(x.clone());
+            let mlp = silu(layer.gate_proj.forward(h.clone())) * layer.up_proj.forward(h);
+            x = x + layer.down_proj.forward(mlp);
+        }
+        cache.len += seq;
+
+        let last = self.norm.forward(x.narrow(1, seq - 1, 1)).reshape([1, c.hidden_size]);
+        let logits = last.matmul(self.lm_head.clone());
+        logits.into_data().try_to_vec::<f32>().expect("logits are f32")
+    }
+
+    /// `cos` and `sin` for positions `start..start + seq`, shaped `[1, 1, seq, head_dim]`.
+    fn rope_tables(&self, start: usize, seq: usize) -> (Tensor<4>, Tensor<4>) {
+        let d = self.config.head_dim;
+        let mut cos = Vec::with_capacity(seq * d);
+        let mut sin = Vec::with_capacity(seq * d);
+        for p in start..start + seq {
+            for _ in 0..2 {
+                for f in &self.inv_freq {
+                    let angle = p as f32 * f;
+                    cos.push(angle.cos());
+                    sin.push(angle.sin());
+                }
+            }
+        }
+        let t = |v| Tensor::<4>::from_data(TensorData::new(v, [1, 1, seq, d]), &self.device);
+        (t(cos), t(sin))
+    }
+}
+
+/// Rotary position embedding, in Hugging Face's "rotate half" layout.
+fn rope(x: Tensor<4>, cos: &Tensor<4>, sin: &Tensor<4>) -> Tensor<4> {
+    let [_, _, _, d] = x.dims();
+    let x1 = x.clone().narrow(3, 0, d / 2);
+    let x2 = x.clone().narrow(3, d / 2, d / 2);
+    let rotated = Tensor::cat(vec![x2.neg(), x1], 3);
+    x * cos.clone() + rotated * sin.clone()
+}
+
+/// Repeats each key/value head `groups` times for grouped-query attention.
+fn repeat_kv(x: Tensor<4>, groups: usize) -> Tensor<4> {
+    if groups == 1 {
+        return x;
+    }
+    let [b, h, s, d] = x.dims();
+    x.unsqueeze_dim::<5>(2).expand([b, h, groups, s, d]).reshape([b, h * groups, s, d])
+}
+
+/// Index of the largest logit.
+pub fn argmax(logits: &[f32]) -> u32 {
+    let mut best = 0;
+    for (i, v) in logits.iter().enumerate() {
+        if *v > logits[best] {
+            best = i;
+        }
+    }
+    best as u32
+}
