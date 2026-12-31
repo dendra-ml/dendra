@@ -50,7 +50,10 @@ impl Linear {
     }
 
     fn forward(&self, x: Tensor<3>) -> Tensor<3> {
-        x.matmul(self.weight.clone().unsqueeze())
+        // A plain 2D matmul: `[batch * seq, d_in] x [d_in, d_out]`.
+        let [b, s, d] = x.dims();
+        let [_, d_out] = self.weight.dims();
+        x.reshape([b * s, d]).matmul(self.weight.clone()).reshape([b, s, d_out])
     }
 }
 

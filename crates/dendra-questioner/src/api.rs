@@ -114,7 +114,7 @@ async fn chat_completions(state: Rc<State>, body: Value) -> Answer {
             json!({ "id": id, "object": "chat.completion.chunk", "created": created, "model": model,
                     "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }] })
         };
-        return Ok(sse(move |tx| async move {
+        return Ok(sse(OPENAI_PING, move |tx| async move {
             let mut split = Splitter::default();
             send_data(&tx, &chunk(json!({ "role": "assistant", "content": "" }), Value::Null));
             while let Ok(out) = outs.recv_async().await {
@@ -186,7 +186,7 @@ async fn completions(state: Rc<State>, body: Value) -> Answer {
             json!({ "id": id, "object": "text_completion", "created": created, "model": model,
                     "choices": [{ "index": 0, "text": text, "finish_reason": finish }] })
         };
-        return Ok(sse(move |tx| async move {
+        return Ok(sse(OPENAI_PING, move |tx| async move {
             while let Ok(out) = outs.recv_async().await {
                 match out {
                     Out::Text(t) => send_data(&tx, &chunk(&t, Value::Null)),
@@ -297,13 +297,22 @@ async fn messages(state: Rc<State>, body: Value) -> Answer {
         .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect())
         .unwrap_or_default();
     let g = generation(&state, &body, &prompt, stops)?;
+    let tool_names: Vec<&str> = body["tools"].as_array().map(|t| t.iter().filter_map(|t| t["name"].as_str()).collect()).unwrap_or_default();
+    eprintln!(
+        "dendra-questioner: messages: {} prompt tokens, {} messages, {} tools {:?}, system {} chars",
+        g.prompt.len(),
+        body["messages"].as_array().map_or(0, Vec::len),
+        tool_names.len(),
+        tool_names,
+        content_text(&body["system"]).map(|s| s.len()).unwrap_or(0),
+    );
     let input_tokens = g.prompt.len();
     let id = format!("msg_{}", unique());
     let model = body["model"].as_str().unwrap_or(&state.info.name).to_string();
     let outs = generate::start(state, g);
 
     if body["stream"].as_bool().unwrap_or(false) {
-        return Ok(sse(move |tx| async move {
+        return Ok(sse(ANTHROPIC_PING, move |tx| async move {
             send_event(&tx, "message_start", &json!({ "type": "message_start", "message": {
                 "id": id, "type": "message", "role": "assistant", "model": model, "content": [],
                 "stop_reason": null, "stop_sequence": null,
@@ -472,13 +481,31 @@ async fn collect(outs: flume::Receiver<Out>) -> Result<(String, Finish, Usage), 
     Err((StatusCode::BAD_GATEWAY, "the generation stopped early".into()))
 }
 
-/// A server-sent events response, written by `fill` on a task of its own.
-fn sse<F, Fut>(fill: F) -> Response<Body>
+/// Sent while the model still reads a long prompt, so clients don't give up on a quiet stream.
+const OPENAI_PING: &[u8] = b": ping\n\n";
+const ANTHROPIC_PING: &[u8] = b"event: ping\ndata: {\"type\": \"ping\"}\n\n";
+const PING_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// A server-sent events response, written by `fill` on a task of its own, with a ping every
+/// [`PING_EVERY`] until `fill` is done.
+fn sse<F, Fut>(ping: &'static [u8], fill: F) -> Response<Body>
 where
     F: FnOnce(flume::Sender<Bytes>) -> Fut,
     Fut: Future<Output = ()> + 'static,
 {
     let (tx, rx) = flume::unbounded::<Bytes>();
+    let weak = tx.downgrade();
+    compio::runtime::spawn(async move {
+        loop {
+            compio::time::sleep(PING_EVERY).await;
+            // Once `fill` drops its sender, the stream ends and so do the pings.
+            match weak.upgrade() {
+                Some(tx) if tx.send(Bytes::from_static(ping)).is_ok() => {}
+                _ => break,
+            }
+        }
+    })
+    .detach();
     compio::runtime::spawn(fill(tx)).detach();
     let body = StreamBody::new(rx.into_stream().map(|b| Ok::<_, Infallible>(Frame::data(b))));
     Response::builder()

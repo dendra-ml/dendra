@@ -63,4 +63,12 @@ fn engine_matches_transformers_and_reuses_the_prefix() {
     let (next, cached) = generate(&inbox, &longer, 4);
     assert_eq!(next, want[4..8]);
     assert_eq!(cached as usize, longer.len() - 1);
+
+    // A side request in between doesn't evict the conversation.
+    let other = ids(&fixture["cases"][1]["input_ids"]);
+    let (side, _) = generate(&inbox, &other, 2);
+    assert_eq!(side, ids(&fixture["cases"][1]["greedy_ids"])[..2]);
+    let (again, cached) = generate(&inbox, &longer, 4);
+    assert_eq!(again, want[4..8]);
+    assert_eq!(cached as usize, longer.len() - 1);
 }

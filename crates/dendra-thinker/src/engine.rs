@@ -51,21 +51,38 @@ pub fn spawn(model: Qwen3, end_tokens: Vec<u32>, cpu: Option<usize>) -> flume::S
                 pin_to_cpu(cpu);
             }
             let context = model.config().max_position_embeddings;
-            let mut last = Cached::default();
+            let mut cached: Vec<Cached> = Vec::new();
             // Parked here, using no CPU, while there is no work.
             while let Ok(job) = jobs.recv() {
-                last = run(&model, &end_tokens, context, job, last);
+                // Take the entry that shares the longest start with this prompt.
+                let best = cached
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, c)| shared_prefix(&c.tokens, &job.prompt))
+                    .filter(|(_, c)| shared_prefix(&c.tokens, &job.prompt) > 0)
+                    .map(|(i, _)| i);
+                let entry = best.map(|i| cached.remove(i)).unwrap_or_default();
+                let entry = run(&model, &end_tokens, context, job, entry);
+                cached.insert(0, entry);
+                cached.truncate(CACHE_ENTRIES);
             }
         })
         .expect("can start the engine thread");
     inbox
 }
 
+/// How many conversations keep their KV cache: the main one, and side requests beside it.
+const CACHE_ENTRIES: usize = 4;
+
+fn shared_prefix(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
 /// Prompts run in pieces of this many tokens, so attention never holds one huge matrix.
 const PREFILL_CHUNK: usize = 512;
 
-/// The KV cache of the last request, and the tokens it holds. A new request that starts
-/// the same way (the next turn of a conversation) reuses it: a one-entry prefix cache.
+/// The KV cache of a past request, and the tokens it holds. A new request that starts the
+/// same way (the next turn of a conversation) reuses it.
 #[derive(Default)]
 struct Cached {
     tokens: Vec<u32>,
@@ -86,7 +103,7 @@ fn run(model: &Qwen3, end_tokens: &[u32], context: usize, job: Job, last: Cached
 
     // Reuse the longest shared start, but always run at least the prompt's last token.
     let Cached { mut tokens, mut cache } = last;
-    let shared = tokens.iter().zip(&job.prompt).take_while(|(a, b)| a == b).count();
+    let shared = shared_prefix(&tokens, &job.prompt);
     let reused = shared.min(job.prompt.len() - 1);
     if reused == 0 {
         cache = KvCache::default();
